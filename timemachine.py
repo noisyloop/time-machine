@@ -27,7 +27,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # --------------------------------------------------------------------------
 # Leap-second constants.
@@ -75,6 +75,12 @@ LEAP_SECONDS = [
     (1_435_708_800, 36),  # 2015-07-01
     (1_483_228_800, 37),  # 2017-01-01
 ]
+# The table above is authoritative only up to the expiry of the latest IERS
+# leap-second list. Bulletin C 72 (July 2026) announced no leap second for
+# 2026-12-31, which carries the table to 2027-06-28. Past that, TAI-UTC is a
+# prediction ("no further leap second"), and the output says so. Bump this
+# date whenever a new Bulletin C is published.
+LEAP_TABLE_EXPIRES = 1_814_140_800      # 2027-06-28T00:00:00Z
 TAI_MINUS_UTC = LEAP_SECONDS[-1][1]     # seconds, TAI - UTC (current)
 GPS_MINUS_UTC = TAI_MINUS_UTC - 19      # seconds, GPS - UTC (current, = 18)
 
@@ -246,12 +252,8 @@ def split_host_port(server, default_port=123):
     return server, default_port
 
 
-def sntp_query(server, timeout):
-    """One SNTP exchange. Returns a result dict; raises on failure."""
-    host, port = split_host_port(server)
-    infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
-    family, socktype, proto, _, addr = infos[0]
-
+def _sntp_exchange(family, socktype, proto, addr, timeout):
+    """One request/reply on one resolved address. Returns raw reply + t1/t4."""
     packet = bytearray(48)
     packet[0] = (0 << 6) | (4 << 3) | 3   # LI=0, VN=4, Mode=3 (client)
 
@@ -262,16 +264,46 @@ def sntp_query(server, timeout):
         struct.pack_into("!Q", packet, 40, t1_ntp)  # transmit timestamp
         sock.sendto(bytes(packet), addr)
 
+        # Keep listening until the deadline: a stray datagram (wrong size,
+        # stale reply, spoofed origin) is ignored rather than ending the
+        # exchange, so it can't be used to knock a source out.
         deadline = time.monotonic() + timeout
+        rejected = None
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                if rejected:
+                    raise ValueError(rejected)
                 raise socket.timeout("timed out")
             sock.settimeout(remaining)
             data, _peer = sock.recvfrom(512)
             t4 = time.time()
-            if len(data) >= 48:
-                break
+            if len(data) < 48:
+                rejected = "short reply"
+                continue
+            if struct.unpack_from("!Q", data, 24)[0] != t1_ntp:
+                rejected = "origin timestamp mismatch (bogus/spoofed reply)"
+                continue
+            return data, t1, t4
+
+
+def sntp_query(server, timeout):
+    """One SNTP exchange. Returns a result dict; raises on failure.
+
+    Every address the name resolves to is tried in turn, so a host with an
+    unroutable IPv6 record still works over IPv4.
+    """
+    host, port = split_host_port(server)
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+    last_err = None
+    for family, socktype, proto, _, addr in infos:
+        try:
+            data, t1, t4 = _sntp_exchange(family, socktype, proto, addr, timeout)
+            break
+        except (OSError, ValueError) as exc:
+            last_err = exc
+    else:
+        raise last_err or OSError(f"no addresses for {host}")
 
     mode = data[0] & 0x07
     leap = (data[0] >> 6) & 0x03
@@ -279,17 +311,18 @@ def sntp_query(server, timeout):
     if mode not in (4, 5):
         raise ValueError(f"unexpected mode {mode} in reply")
     if stratum == 0:
-        kod = data[12:16].decode("ascii", "replace")
+        kod = data[12:16].decode("ascii", "replace").strip("\x00")
         raise ValueError(f"kiss-of-death from server ({kod!r})")
-    origin = struct.unpack_from("!Q", data, 24)[0]
-    if origin != t1_ntp:
-        raise ValueError("origin timestamp mismatch (bogus/spoofed reply)")
-
+    if stratum >= 16:
+        raise ValueError(f"server is unsynchronized (stratum {stratum})")
     if leap == 3:
         raise ValueError("server reports an unsynchronized clock (LI=3)")
+    t3_raw = struct.unpack_from("!Q", data, 40)[0]
+    if t3_raw == 0:
+        raise ValueError("server sent a zero transmit timestamp")
 
     t2 = ntp64_to_unix(struct.unpack_from("!Q", data, 32)[0], pivot=t1)
-    t3 = ntp64_to_unix(struct.unpack_from("!Q", data, 40)[0], pivot=t1)
+    t3 = ntp64_to_unix(t3_raw, pivot=t1)
     offset, delay = offset_delay(t1, t2, t3, t4)
 
     refid = data[12:16]
@@ -357,6 +390,23 @@ def build_consensus(results, outlier_ms):
 # --------------------------------------------------------------------------
 # gpsd cross-check (optional; pure stdlib socket + json)
 # --------------------------------------------------------------------------
+def parse_gpsd_time(text):
+    """gpsd's ISO-8601 TPV time -> Unix seconds, or None if unparseable.
+
+    gpsd emits anywhere from 0 to 9 fractional digits, which older Pythons'
+    fromisoformat() rejects, so the fraction is split off and added back.
+    """
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d+)?Z?", str(text).strip())
+    if not m:
+        return None
+    try:
+        base = dt.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    frac = float(m.group(2)) if m.group(2) else 0.0
+    return base.replace(tzinfo=dt.timezone.utc).timestamp() + frac
+
+
 def gpsd_query(host="127.0.0.1", port=2947, timeout=3.0):
     """Ask a local gpsd for satellite-derived time via its JSON protocol.
 
@@ -395,8 +445,9 @@ def gpsd_query(host="127.0.0.1", port=2947, timeout=3.0):
                         continue
                     saw_tpv = True
                     if msg.get("mode", 0) >= 2 and "time" in msg:
-                        iso = msg["time"].replace("Z", "+00:00")
-                        gps_unix = dt.datetime.fromisoformat(iso).timestamp()
+                        gps_unix = parse_gpsd_time(msg["time"])
+                        if gps_unix is None:
+                            continue
                         return "ok", {
                             "time_unix": gps_unix,
                             "local_unix": local,
@@ -431,6 +482,7 @@ def scales_for(unix_s):
         "gps_tow": None,
         "gps_week_mod1024": None,
         "gps_minus_utc_s": gps_utc,
+        "leap_table_predicted": unix_s >= LEAP_TABLE_EXPIRES,
         "unix_s": unix_s,
         "unix_ns": int(round(unix_s * 1e9)),
         "ntp_s": unix_s + NTP_UNIX_DELTA,
@@ -459,7 +511,7 @@ def scales_for(unix_s):
 
 
 def hours_to_hms(hours):
-    total = hours * 3600.0
+    total = round(hours * 3600.0, 1) % 86400.0   # avoid "59.96" -> "60.0"
     h = int(total // 3600)
     m = int((total % 3600) // 60)
     s = total % 60
@@ -476,7 +528,10 @@ def render_scales(scales, indent="  "):
     if scales.get("local"):
         row("Local", scales["local"])
     if scales["tai"] is not None:
-        row("TAI", scales["tai"])
+        tai = scales["tai"]
+        if scales.get("leap_table_predicted"):
+            tai += dim("  (predicted: past the leap-second table's expiry)")
+        row("TAI", tai)
     else:
         row("TAI", dim("n/a — before 1972 UTC had no integer offset from TAI"))
     if scales["gps_week"] is not None:
@@ -489,7 +544,7 @@ def render_scales(scales, indent="  "):
     row("NTP", f"{scales['ntp_s']:.6f} s since 1900  |  {scales['ntp_hex']}")
     row("Julian", f"JD {scales['jd']:.6f}  ·  MJD {scales['mjd']:.6f}")
     row("Sidereal", f"GMST {hours_to_hms(scales['gmst_hours'])}")
-    row("Swatch", f"@{scales['beats']:06.2f} .beats (BMT, UTC+1)")
+    row("Swatch", f"@{math.floor(scales['beats'] * 100) / 100:06.2f} .beats (BMT, UTC+1)")
     row("Calendar", f"day {scales['day_of_year']} of year · ISO {scales['iso_week']}")
     return "\n".join(lines)
 
@@ -524,8 +579,9 @@ def render_report(results, consensus, gps_status, gps_data, scales, args):
             out.append(f"  {name}  {red('unreachable')}  {dim(r['error'])}")
             continue
         flag = red("  ⚠ OUTLIER") if r.get("outlier") else ""
+        address = f"{r['address']:<17}"   # pad before colouring, or ANSI codes eat the width
         out.append(
-            f"  {name}  {dim(r['address']):<17}  s{r['stratum']}  "
+            f"  {name}  {dim(address)}  s{r['stratum']:<2}  "
             f"offset {colored_offset(r['offset'])}  "
             f"delay {fmt_ms(r['delay'], signed=False)}{flag}"
         )
@@ -565,6 +621,13 @@ def render_report(results, consensus, gps_status, gps_data, scales, args):
                        f"{args.gpsd_host}:{args.gpsd_port}) — continuing on NTP alone."))
     out.append("")
 
+    if time.time() >= LEAP_TABLE_EXPIRES:
+        out.append(yellow("  ⚠ the built-in leap-second table expired on "
+                          + dt.datetime.fromtimestamp(LEAP_TABLE_EXPIRES, dt.timezone.utc)
+                          .strftime("%Y-%m-%d")
+                          + "; check IERS Bulletin C and update LEAP_SECONDS / "
+                            "LEAP_TABLE_EXPIRES"))
+        out.append("")
     out.append(bold("The consensus instant, across the scales"))
     out.append(render_scales(scales))
     out.append("")
@@ -705,19 +768,30 @@ def run_watch(args):
 # --------------------------------------------------------------------------
 # Epoch gallery
 # --------------------------------------------------------------------------
-def run_epochs():
+EPOCH_GALLERY = [
+    ("MJD epoch", "mjd-epoch", "Modified Julian Date day 0"),
+    ("NTP epoch", "ntp-epoch", "NTP era 0 begins"),
+    ("Moon landing", "moon-landing", "Eagle has landed"),
+    ("Unix epoch", "unix-epoch", "time_t zero"),
+    ("GPS epoch", "gps-epoch", "GPS week 0 begins"),
+    ("Y2K", "y2k", "the bug that mostly wasn't"),
+    ("BTTF day", "bttf", "Doc Brown's destination"),
+    ("NTP rollover", "ntp-rollover", "NTP era 0 ends"),
+    ("2038 cliff", "2038", "int32 time_t overflows"),
+]
+
+
+def run_epochs(as_json=False):
+    if as_json:
+        print(json.dumps({
+            "kind": "time-machine.epochs",
+            "epochs": [{"name": key, "label": label, "note": note,
+                        "scales": scales_for(NAMED_INSTANTS[key])}
+                       for label, key, note in EPOCH_GALLERY],
+        }, default=str))
+        return
     print(bold("── epoch gallery ─ famous zero-points and cliff edges " + "─" * 10))
-    rows = [
-        ("MJD epoch", NAMED_INSTANTS["mjd-epoch"], "Modified Julian Date day 0"),
-        ("NTP epoch", NAMED_INSTANTS["ntp-epoch"], "NTP era 0 begins"),
-        ("Moon landing", NAMED_INSTANTS["moon-landing"], "Eagle has landed"),
-        ("Unix epoch", NAMED_INSTANTS["unix-epoch"], "time_t zero"),
-        ("GPS epoch", NAMED_INSTANTS["gps-epoch"], "GPS week 0 begins"),
-        ("Y2K", NAMED_INSTANTS["y2k"], "the bug that mostly wasn't"),
-        ("BTTF day", NAMED_INSTANTS["bttf"], "Doc Brown's destination"),
-        ("NTP rollover", NAMED_INSTANTS["ntp-rollover"], "NTP era 0 ends"),
-        ("2038 cliff", NAMED_INSTANTS["2038"], "int32 time_t overflows"),
-    ]
+    rows = [(label, NAMED_INSTANTS[key], note) for label, key, note in EPOCH_GALLERY]
     print(f"  {'name':<13} {'UTC':<21} {'unix s':>13} {'JD':>14}  {'GPS week':>8}")
     for name, unix_s, note in rows:
         utc = dt.datetime.fromtimestamp(unix_s, dt.timezone.utc)
@@ -732,8 +806,22 @@ def run_epochs():
 # --------------------------------------------------------------------------
 # --at parsing: absolute, relative, named — pick your destination
 # --------------------------------------------------------------------------
+# datetime can only represent years 1..9999; keep --at inside that window.
+MIN_INSTANT = dt.datetime(1, 1, 2, tzinfo=dt.timezone.utc).timestamp()
+MAX_INSTANT = dt.datetime(9999, 12, 30, tzinfo=dt.timezone.utc).timestamp()
+
+
 def parse_instant(text):
     """ISO-8601, Unix seconds, relative (+90m/-2d/+1y), or a named instant."""
+    value = _parse_instant(text)
+    if not math.isfinite(value) or not MIN_INSTANT <= value <= MAX_INSTANT:
+        raise argparse.ArgumentTypeError(
+            f"instant {text.strip()!r} is outside the supported range "
+            f"(0001-01-02 to 9999-12-30)")
+    return value
+
+
+def _parse_instant(text):
     text = text.strip()
     if text in NAMED_INSTANTS:
         value = NAMED_INSTANTS[text]
@@ -833,6 +921,32 @@ def run_selftest():
           abs(build_parser().parse_args(normalize_argv(["--at", "-2d"])).at
               - (time.time() - 2 * 86400)) < 5)
 
+    check("gpsd time parses with 0, 2 and 9 fractional digits",
+          parse_gpsd_time("2015-10-21T16:29:00Z") == NAMED_INSTANTS["bttf"]
+          and abs(parse_gpsd_time("2015-10-21T16:29:00.25Z")
+                  - NAMED_INSTANTS["bttf"] - 0.25) < 1e-6
+          and abs(parse_gpsd_time("2015-10-21T16:29:00.123456789Z")
+                  - NAMED_INSTANTS["bttf"] - 0.123456789) < 1e-6
+          and parse_gpsd_time("garbage") is None)
+
+    rejected = 0
+    for bad in ("inf", "nan", "1e20", "-1e20"):
+        try:
+            parse_instant(bad)
+        except argparse.ArgumentTypeError:
+            rejected += 1
+    check("--at rejects non-finite and out-of-range instants cleanly",
+          rejected == 4, f"rejected {rejected}/4")
+
+    check("leap table is marked predicted past its expiry, not before",
+          scales_for(LEAP_TABLE_EXPIRES)["leap_table_predicted"]
+          and not scales_for(LEAP_TABLE_EXPIRES - 1)["leap_table_predicted"])
+
+    check("sidereal display never shows 60.0 seconds",
+          hours_to_hms(23.99999) == "00:00:00.0"
+          and hours_to_hms(1 + 59.99 / 3600) == "01:01:00.0",
+          f"got {hours_to_hms(23.99999)}, {hours_to_hms(1 + 59.99 / 3600)}")
+
     print()
     if failures:
         print(red(f"{failures} check(s) failed"))
@@ -844,6 +958,20 @@ def run_selftest():
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
+def positive_float(text):
+    value = float(text)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive number, got {text!r}")
+    return value
+
+
+def positive_int(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {text!r}")
+    return value
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="time-machine",
@@ -871,15 +999,15 @@ def build_parser():
     p.add_argument("--server", action="append", metavar="HOST",
                    help="NTP server to query; repeatable "
                         f"(default: {', '.join(DEFAULT_SERVERS)})")
-    p.add_argument("--timeout", type=float, default=2.0, metavar="SEC",
+    p.add_argument("--timeout", type=positive_float, default=2.0, metavar="SEC",
                    help="per-query UDP timeout in seconds (default: 2)")
-    p.add_argument("--samples", type=int, default=1, metavar="N",
+    p.add_argument("--samples", type=positive_int, default=1, metavar="N",
                    help="SNTP exchanges per server, best (lowest-delay) kept "
                         "(default: 1)")
-    p.add_argument("--outlier-ms", type=float, default=100.0, metavar="MS",
+    p.add_argument("--outlier-ms", type=positive_float, default=100.0, metavar="MS",
                    help="flag sources deviating more than this from the median "
                         "offset (default: 100)")
-    p.add_argument("--watch", type=float, metavar="N",
+    p.add_argument("--watch", type=positive_float, metavar="N",
                    help="re-poll every N seconds; tracks min/max/mean offset and "
                         "drift rate in ppm (offset regressed against "
                         "time.monotonic())")
@@ -940,7 +1068,7 @@ def main(argv=None):
     if args.selftest:
         return run_selftest()
     if args.epochs:
-        run_epochs()
+        run_epochs(as_json=args.json)
         return 0
 
     if args.at is not None:
@@ -958,9 +1086,6 @@ def main(argv=None):
         return 0
 
     if args.watch is not None:
-        if args.watch <= 0:
-            print("--watch interval must be positive", file=sys.stderr)
-            return 1
         return run_watch(args)
 
     # One-shot report.
@@ -993,6 +1118,8 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
     except BrokenPipeError:
         # Downstream closed the pipe (e.g. `... | head`); exit quietly.
         import os
