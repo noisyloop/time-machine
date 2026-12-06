@@ -17,7 +17,7 @@ $ python3 timemachine.py                 # one-shot audit against 4 authorities
 $ python3 timemachine.py --json          # machine-readable, for piping
 $ python3 timemachine.py --watch 10      # re-poll every 10 s, fit drift in ppm
 $ python3 timemachine.py --selftest      # offline sanity checks
-$ python3 timemachine.py --epochs        # gallery of famous zero-points
+$ python3 timemachine.py --epochs        # gallery of famous zero-points (--json too)
 $ python3 timemachine.py --at bttf       # offline time travel across all scales
 $ python3 timemachine.py --at 2015-10-21T16:29Z
 $ python3 timemachine.py --at -- -2d     # relative jumps: ±N[smhdwy]
@@ -28,8 +28,11 @@ $ python3 timemachine.py --at -- -2d     # relative jumps: ±N[smhdwy]
 - **Hand-built SNTP client** over UDP/123 (48-byte packet, LI=0/VN=4/Mode=3).
   Computes offset `((T2−T1)+(T3−T4))/2` and delay `(T4−T1)−(T3−T2)` from the
   four timestamps, and verifies the origin-timestamp echo against spoofed
-  replies. Servers are queried in parallel; unreachable hosts degrade
-  gracefully.
+  replies. Stray or spoofed datagrams are ignored rather than aborting the
+  exchange; kiss-of-death, stratum-16 and LI=3 (unsynchronized) replies are
+  rejected. Every resolved address is tried, so a host with an unroutable
+  IPv6 record still works over IPv4. Servers are queried in parallel;
+  unreachable hosts degrade gracefully.
 - **Cross-source disagreement**: picks the best source by lowest round-trip
   delay, reports the max pairwise offset spread, and flags any server whose
   offset deviates from the median by more than `--outlier-ms` (default 100 ms)
@@ -47,7 +50,10 @@ $ python3 timemachine.py --at -- -2d     # relative jumps: ±N[smhdwy]
   leap-second history (1972 onward) at the top of the file, so time travel is
   accurate: on 2015-10-21 TAI was UTC+36 s, not today's +37 s. Before 1972
   (no integer TAI−UTC) and before the GPS epoch those scales show as n/a.
-  TAI−GPS is pinned at 19 s.
+  TAI−GPS is pinned at 19 s. The table is authoritative until
+  `LEAP_TABLE_EXPIRES` (2027-06-28, per IERS Bulletin C 72); instants past
+  that are labelled *predicted*, and a live audit warns once the table is
+  stale.
 - **NTP era-aware**: timestamps are decoded relative to the local clock, so
   the client keeps working past the 2036-02-07 NTP era rollover.
 - **Watch mode** (`--watch N`): tracks min/max/mean offset and estimates the
